@@ -403,8 +403,8 @@ body::before {
       </div>
       <button class="btn primary" id="sp-btn" onclick="runSpeedTest()">▶ Run speed test</button>
       <p class="sp-note">
-        <span>navigator.connection</span> gives real downlink + RTT on Chrome Android &amp; Edge.<br>
-        Speed test measures actual throughput by timing a real download.
+        Measures your real connection by timing actual downloads and pinging Google 5×. Works on <span>Safari, Chrome, Firefox</span> — no special APIs needed.<br>
+        On Chrome/Android, also reads <span>navigator.connection</span> for a live downlink estimate.
       </p>
     </div>
 
@@ -448,11 +448,13 @@ body::before {
       <div class="limit-note">
         <span class="hl">⚠ Browser Wi-Fi limits:</span> Mobile browsers cannot read raw RSSI or list nearby networks — that's blocked by iOS and Android for privacy.<br><br>
         <span class="ok">✓ What IS real on this page:</span><br>
-        • Connection type, downlink estimate, RTT (<code>navigator.connection</code>)<br>
-        • Measured download speed (real fetch timing)<br>
+        • RTT latency — 5 real pings, median taken (all browsers)<br>
+        • Download speed — real fetch timing of ~550KB (all browsers)<br>
+        • Signal estimate — derived from your RTT + speed combined<br>
+        • navigator.connection type/downlink/RTT (Chrome/Android bonus)<br>
         • Your manually-dropped heatmap points (saved to device)<br>
         • Camera AR overlay (real camera feed)<br>
-        • Device motion / orientation in AR
+        • Device tilt parallax in AR (iOS + Android)
       </div>
 
       <div class="info-block">
@@ -488,81 +490,168 @@ body::before {
 
 <script>
 // ═══════════════════════════════════════════════════════════════
-//  REAL: navigator.connection
+//  UNIVERSAL CONNECTION MEASUREMENT
+//  Works on Safari iOS, Chrome Android, Firefox — no proprietary APIs.
+//  Strategy:
+//    1. Ping probe  — fetch a 1-byte resource 5× and median the RTT
+//    2. Speed probe — fetch ~550 KB and time the download
+//    3. navigator.connection — bonus data if Chrome/Android
+//  Signal dBm is estimated from measured RTT + speed combined.
 // ═══════════════════════════════════════════════════════════════
 let speedHistory  = [];
 let measuredSpeed = null;
+let measuredRTT   = null;
 let connData      = {};
+let probeRunning  = false;
 
-function readConn() {
-  const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  const online = navigator.onLine;
+// 1×1 transparent GIF hosted on a reliable CDN — tiny, cache-busted
+const PING_URL  = () => 'https://www.google.com/favicon.ico?_=' + Date.now() + Math.random();
+const SPEED_URL = () => 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js?_=' + Date.now();
 
-  if (c) {
-    connData = { type: c.effectiveType, dl: c.downlink, rtt: c.rtt, save: c.saveData };
-    document.getElementById('cp-type').textContent  = c.effectiveType || '—';
-    document.getElementById('cp-dl').textContent    = c.downlink ? c.downlink + ' Mb' : '—';
-    document.getElementById('cp-rtt').textContent   = c.rtt ? c.rtt + ' ms' : '—';
-    document.getElementById('cp-save').textContent  = c.saveData ? 'ON' : 'off';
-    document.getElementById('sp-nav').innerHTML     = (c.downlink || '—') + '<span class="scard-unit"> Mb</span>';
-    document.getElementById('sp-rtt2').innerHTML    = (c.rtt || '—') + '<span class="scard-unit"> ms</span>';
-    document.getElementById('inf-type').textContent = c.effectiveType || '—';
-    document.getElementById('inf-dl').textContent   = c.downlink ? c.downlink + ' Mbps' : '—';
-    document.getElementById('inf-rtt').textContent  = c.rtt ? c.rtt + ' ms' : '—';
-    document.getElementById('inf-save').textContent = c.saveData ? 'Yes' : 'No';
-    document.getElementById('inf-api').textContent  = 'Yes ✓';
-    document.getElementById('live-label').textContent = c.downlink ? c.downlink + ' Mb' : 'LIVE';
-
-    if (c.downlink) {
-      speedHistory.push(c.downlink);
-      if (speedHistory.length > 60) speedHistory.shift();
-    }
-
-    // colour the RTT pill
-    const rttPill = document.getElementById('cp-rtt').parentElement;
-    rttPill.className = 'cpill ' + (c.rtt < 50 ? 'ok' : c.rtt < 150 ? 'warn' : 'bad');
-    const dlPill = document.getElementById('cp-dl').parentElement;
-    dlPill.className = 'cpill ' + (c.downlink > 20 ? 'ok' : c.downlink > 5 ? 'warn' : 'bad');
-  } else {
-    document.getElementById('inf-api').textContent  = 'No (use Chrome)';
-    document.getElementById('cp-type').textContent  = 'n/a';
+// Measure RTT: fetch a tiny resource, return ms
+async function probePing() {
+  const url = PING_URL();
+  const t0 = performance.now();
+  try {
+    await fetch(url, { cache: 'no-store', mode: 'no-cors' });
+    return Math.round(performance.now() - t0);
+  } catch {
+    return null;
   }
-
-  document.getElementById('inf-online').textContent  = online ? 'Yes ✓' : 'No ✗';
-  document.getElementById('inf-online').className    = 'info-val ' + (online ? 'good' : 'bad');
-
-  drawSpeedChart();
-  updateInfoPanel();
 }
 
-// ═══════════════════════════════════════════════════════════════
-//  REAL: fetch-based speed test
-// ═══════════════════════════════════════════════════════════════
-async function runSpeedTest() {
-  const btn = document.getElementById('sp-btn');
-  btn.disabled = true; btn.textContent = '⟳ Testing...';
-  document.getElementById('sp-meas').innerHTML = '...<span class="scard-unit"> Mb</span>';
+// Run 5 pings, take the median (filters out outliers)
+async function measureRTT() {
+  const results = [];
+  for (let i = 0; i < 5; i++) {
+    const r = await probePing();
+    if (r !== null) results.push(r);
+  }
+  if (results.length === 0) return null;
+  results.sort((a, b) => a - b);
+  return results[Math.floor(results.length / 2)];
+}
 
+// Measure download speed in Mbps
+async function measureSpeed() {
+  const url = SPEED_URL();
+  const t0 = performance.now();
   try {
-    // ~550 KB file, cache-busted
-    const url = 'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js?_=' + Date.now();
-    const t0 = performance.now();
     const res = await fetch(url, { cache: 'no-store' });
     const buf = await res.arrayBuffer();
     const t1  = performance.now();
-    const mbps = ((buf.byteLength * 8) / ((t1 - t0) / 1000) / 1e6).toFixed(1);
-    measuredSpeed = parseFloat(mbps);
-    document.getElementById('sp-meas').innerHTML = mbps + '<span class="scard-unit"> Mb</span>';
-    document.getElementById('live-label').textContent = mbps + ' Mb';
-    speedHistory.push(measuredSpeed);
-    if (speedHistory.length > 60) speedHistory.shift();
-    drawSpeedChart();
-  } catch (e) {
-    document.getElementById('sp-meas').innerHTML = 'ERR<span class="scard-unit"></span>';
+    const mbps = (buf.byteLength * 8) / ((t1 - t0) / 1000) / 1e6;
+    return { mbps: parseFloat(mbps.toFixed(1)), bytes: buf.byteLength, ms: Math.round(t1 - t0) };
+  } catch {
+    return null;
+  }
+}
+
+// Convert measured RTT + speed → estimated dBm
+// This is an approximation — it correlates with signal quality, not raw RSSI
+function estimateDBm(rtt, mbps) {
+  if (!rtt && !mbps) return null;
+  // Score 0–100 from RTT (lower = better)
+  const rttScore  = rtt  ? Math.max(0, Math.min(100, 100 - (rtt - 5) / 3))  : 50;
+  // Score 0–100 from speed (higher = better, log scale)
+  const dlScore   = mbps ? Math.max(0, Math.min(100, Math.log10(mbps + 1) / Math.log10(101) * 100)) : 50;
+  const combined  = rttScore * 0.55 + dlScore * 0.45;
+  // Map 0–100 score → -95 to -30 dBm
+  return Math.round(-95 + combined * 0.65);
+}
+
+// Quality label from dBm
+function qualityLabel(dbm) {
+  if (dbm >= -55) return { label: 'Excellent', cls: 'ok' };
+  if (dbm >= -65) return { label: 'Good',      cls: 'ok' };
+  if (dbm >= -75) return { label: 'Fair',       cls: 'warn' };
+  if (dbm >= -85) return { label: 'Weak',       cls: 'warn' };
+  return             { label: 'Poor',       cls: 'bad' };
+}
+
+// Main probe loop — runs automatically, no button needed on Safari
+async function runProbe(isManual = false) {
+  if (probeRunning && !isManual) return;
+  probeRunning = true;
+
+  const btn = document.getElementById('sp-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '⟳ Measuring...'; }
+
+  // Show "measuring" state in pills
+  ['cp-type','cp-dl','cp-rtt'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '...';
+  });
+
+  try {
+    // Run RTT and speed in parallel for speed
+    const [rtt, speedResult] = await Promise.all([measureRTT(), measureSpeed()]);
+    measuredRTT   = rtt;
+    measuredSpeed = speedResult ? speedResult.mbps : null;
+
+    const dbm = estimateDBm(measuredRTT, measuredSpeed);
+    const { label, cls } = dbm ? qualityLabel(dbm) : { label: '—', cls: '' };
+
+    connData = { rtt: measuredRTT, mbps: measuredSpeed, dbm, label };
+
+    // Also read navigator.connection if available (Chrome bonus)
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const navType = c ? (c.effectiveType || '—') : null;
+    const navDl   = c ? c.downlink : null;
+
+    // Update Speed panel
+    const displayRTT   = measuredRTT   ? measuredRTT + ' ms'   : '—';
+    const displaySpeed = measuredSpeed ? measuredSpeed + ' Mb'  : '—';
+    const displayNav   = navDl         ? navDl + ' Mb (est)'   : displaySpeed;
+
+    document.getElementById('cp-type').textContent = navType || (dbm ? label : '—');
+    document.getElementById('cp-dl').textContent   = displaySpeed;
+    document.getElementById('cp-rtt').textContent  = displayRTT;
+    document.getElementById('cp-save').textContent = c?.saveData ? 'ON' : '—';
+
+    document.getElementById('sp-meas').innerHTML   = displaySpeed + '<span class="scard-unit"></span>';
+    document.getElementById('sp-nav').innerHTML    = displayNav + '<span class="scard-unit"></span>';
+    document.getElementById('sp-rtt2').innerHTML   = displayRTT + '<span class="scard-unit"></span>';
+
+    document.getElementById('inf-type').textContent = navType || label || '—';
+    document.getElementById('inf-dl').textContent   = displaySpeed;
+    document.getElementById('inf-rtt').textContent  = displayRTT;
+    document.getElementById('inf-save').textContent = c?.saveData ? 'Yes' : 'No';
+    document.getElementById('inf-api').textContent  = c ? 'Chrome API + fetch ✓' : 'fetch timing ✓';
+    document.getElementById('inf-online').textContent = navigator.onLine ? 'Yes ✓' : 'No ✗';
+    document.getElementById('inf-online').className  = 'info-val ' + (navigator.onLine ? 'good' : 'bad');
+
+    // Live pill label
+    if (measuredSpeed) document.getElementById('live-label').textContent = measuredSpeed + ' Mb';
+    else if (measuredRTT) document.getElementById('live-label').textContent = measuredRTT + 'ms RTT';
+
+    // Colour pills
+    const rttPill = document.getElementById('cp-rtt').parentElement;
+    rttPill.className = 'cpill ' + (measuredRTT < 50 ? 'ok' : measuredRTT < 150 ? 'warn' : 'bad');
+    const dlPill = document.getElementById('cp-dl').parentElement;
+    if (measuredSpeed) dlPill.className = 'cpill ' + (measuredSpeed > 20 ? 'ok' : measuredSpeed > 5 ? 'warn' : 'bad');
+
+    // Push to chart
+    if (measuredSpeed) {
+      speedHistory.push(measuredSpeed);
+      if (speedHistory.length > 60) speedHistory.shift();
+    }
+
+  } catch(e) {
+    document.getElementById('cp-type').textContent = 'error';
   }
 
-  btn.disabled = false; btn.textContent = '▶ Run speed test';
+  drawSpeedChart();
+  updateInfoPanel();
+  if (btn) { btn.disabled = false; btn.textContent = '▶ Run again'; }
+  probeRunning = false;
 }
+
+// Called by the manual button
+function runSpeedTest() { runProbe(true); }
+
+// readConn is now just an alias that triggers a probe
+function readConn() { runProbe(false); }
 
 // ═══════════════════════════════════════════════════════════════
 //  SPEED CHART
@@ -634,17 +723,10 @@ function savePoints() {
 }
 
 function getCurrentSignaldBm() {
-  const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  if (c && c.downlink) {
-    // Map downlink Mbps → approximate dBm range (-30 to -90)
-    // 100Mb → -30 dBm, 1Mb → -85 dBm (log scale)
-    const clamped = Math.max(0.1, Math.min(100, c.downlink));
-    return Math.round(-30 - (Math.log10(100 / clamped) / Math.log10(1000)) * 60);
-  }
-  // Fallback: use RTT if available
-  if (c && c.rtt) {
-    return Math.round(Math.max(-95, Math.min(-30, -30 - c.rtt / 5)));
-  }
+  // Use our measured values — works on Safari and Chrome alike
+  if (connData.dbm) return connData.dbm;
+  // If a probe hasn't finished yet, kick one off silently
+  if (!probeRunning) runProbe(false);
   return null;
 }
 
@@ -809,8 +891,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   drawHeatmap();
   buildRooms();
-  readConn();
-  setInterval(readConn, 3000);
+  // Auto-run on load — works on Safari, Chrome, Firefox
+  runProbe(true);
+  // Re-probe every 30s (not 3s — this downloads ~550KB each time)
+  setInterval(() => runProbe(false), 30000);
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -869,7 +953,7 @@ function buildRooms() {
 function measureRoom(name) {
   const sig = getCurrentSignaldBm();
   if (sig === null) {
-    alert('No signal data from navigator.connection.\nMake sure you\'re using Chrome on Android, or run the speed test first.');
+    alert('Still measuring your connection — wait a moment then try again. Make sure you\'re connected to Wi-Fi.');
     return;
   }
   roomData[name] = { dbm: sig, t: Date.now() };
