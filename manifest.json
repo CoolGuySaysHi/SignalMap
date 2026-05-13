@@ -1,0 +1,14 @@
+{
+  "name": "SignalMap",
+  "short_name": "SignalMap",
+  "description": "Wi-Fi signal mapper with AR mode and real speed testing",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060a0e",
+  "theme_color": "#060a0e",
+  "orientation": "any",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
